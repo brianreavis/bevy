@@ -121,6 +121,16 @@ pub struct MeshAllocatorSettings {
     ///
     /// The default value is 1.5.
     pub growth_factor: f64,
+
+    /// The most meshes a general slab holds. A slab that reaches it takes no
+    /// more, and further meshes go to another slab.
+    ///
+    /// The slab's allocator reserves its bookkeeping for this many up front,
+    /// about 32 bytes each, so the default holds 4 MiB per slab whether or not
+    /// it is ever used. Lower it when slabs are small or meshes are few.
+    ///
+    /// The default value is 131072.
+    pub max_allocations_per_slab: u32,
 }
 
 impl Default for MeshAllocatorSettings {
@@ -134,6 +144,7 @@ impl Default for MeshAllocatorSettings {
             large_threshold: 1024 * 1024 * 256,
             // 1.5× growth
             growth_factor: 1.5,
+            max_allocations_per_slab: 128 * 1024,
         }
     }
 }
@@ -151,6 +162,8 @@ pub struct MeshSlabStats {
     pub used_bytes: u64,
     /// A slab holding one mesh alone (over the large threshold).
     pub large_object: bool,
+    /// Meshes allocated in it.
+    pub allocations: u32,
 }
 
 /// The hardware buffer that mesh data lives in, as well as the range within
@@ -463,6 +476,8 @@ impl MeshAllocator {
                     capacity_bytes: slab.buffer_size(),
                     used_bytes: used_slots * slot_size,
                     large_object: false,
+                    allocations: (general.resident_allocations.len()
+                        + general.pending_allocations.len()) as u32,
                 }
             }
             Slab::LargeObject(large) => MeshSlabStats {
@@ -471,6 +486,7 @@ impl MeshAllocator {
                 capacity_bytes: slab.buffer_size(),
                 used_bytes: slab.buffer_size(),
                 large_object: true,
+                allocations: 1,
             },
         })
     }
@@ -976,7 +992,10 @@ impl GeneralSlab {
             .max(offset_allocator::ext::min_allocator_size(data_slot_count));
 
         let mut new_slab = GeneralSlab {
-            allocator: Allocator::new(max_slab_slot_capacity),
+            allocator: Allocator::with_max_allocs(
+                max_slab_slot_capacity,
+                settings.max_allocations_per_slab.clamp(1, 128 * 1024),
+            ),
             buffer: None,
             resident_allocations: HashMap::default(),
             pending_allocations: HashMap::default(),
