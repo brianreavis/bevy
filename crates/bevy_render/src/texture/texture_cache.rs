@@ -83,6 +83,14 @@ impl TextureCache {
         }
     }
 
+    /// Every texture the cache holds, whether taken this frame or not.
+    pub fn textures(&self) -> impl Iterator<Item = &Texture> {
+        self.textures
+            .values()
+            .flatten()
+            .map(|texture| &texture.texture)
+    }
+
     /// Returns `true` if the texture cache contains no textures.
     pub fn is_empty(&self) -> bool {
         self.textures.is_empty()
