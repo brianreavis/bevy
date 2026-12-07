@@ -88,6 +88,18 @@ impl TextureCache {
         self.textures.is_empty()
     }
 
+    /// Drops every texture not taken this frame, rather than waiting for it
+    /// to age out. For a frame whose targets were resized: the textures of
+    /// the old size will not be asked for again, and holding them for the
+    /// usual few frames keeps both sizes resident at once. Call before
+    /// [`Self::update`].
+    pub fn release_unused(&mut self) {
+        self.textures.retain(|_, textures| {
+            textures.retain(|texture| texture.taken);
+            !textures.is_empty()
+        });
+    }
+
     /// Updates the cache and only retains recently used textures.
     pub fn update(&mut self) {
         self.textures.retain(|_, textures| {
