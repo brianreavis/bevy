@@ -277,6 +277,16 @@ impl PipelineCache {
     }
 
     /// Returns a iterator of the IDs of all currently waiting pipelines.
+    /// Releases the shader composer's import modules and their IR; see
+    /// [`ShaderCache::release_composed_imports`]. Returns whether anything
+    /// was released. Blocks while a pipeline is composing.
+    pub fn release_composed_shader_imports(&self) -> bool {
+        self.shader_cache
+            .lock()
+            .unwrap()
+            .release_composed_imports()
+    }
+
     pub fn waiting_pipelines(&self) -> impl Iterator<Item = CachedPipelineId> + '_ {
         self.waiting_pipelines.iter().copied()
     }

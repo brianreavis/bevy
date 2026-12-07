@@ -70,6 +70,9 @@ pub struct ShaderCache<ShaderModule, RenderDevice> {
     import_path_shaders: HashMap<ShaderImport, AssetId<Shader>>,
     waiting_on_import: HashMap<ShaderImport, Vec<AssetId<Shader>>>,
     pub composer: naga_oil::compose::Composer,
+    /// Whether the composer has composed anything since
+    /// [`Self::release_composed_imports`] last emptied it.
+    composed_since_release: bool,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq, Debug, Hash)]
@@ -128,7 +131,29 @@ impl<ShaderModule, RenderDevice> ShaderCache<ShaderModule, RenderDevice> {
             shaders: Default::default(),
             import_path_shaders: Default::default(),
             waiting_on_import: Default::default(),
+            composed_since_release: false,
         }
+    }
+
+    /// Empties the composer: every import module it holds, with the IR it
+    /// built for each set of shader defs it was composed under. Returns
+    /// whether there was anything to release.
+    ///
+    /// Nothing is lost. The import sources stay in this cache, and
+    /// [`Self::get`] adds back any import the composer lacks before
+    /// composing, so a shader composed later costs only the re-parse of
+    /// its imports. Modules already composed, and the pipelines built from
+    /// them, are untouched.
+    pub fn release_composed_imports(&mut self) -> bool {
+        if !self.composed_since_release {
+            return false;
+        }
+        self.composed_since_release = false;
+        let names: Vec<String> = self.composer.module_sets.keys().cloned().collect();
+        for name in &names {
+            self.composer.remove_composable_module(name);
+        }
+        !names.is_empty()
     }
 
     #[expect(
@@ -268,6 +293,7 @@ impl<ShaderModule, RenderDevice> ShaderCache<ShaderModule, RenderDevice> {
                             })
                             .collect::<std::collections::HashMap<_, _>>();
 
+                        self.composed_since_release = true;
                         let mut naga = self.composer.make_naga_module(
                             naga_oil::compose::NagaModuleDescriptor {
                                 shader_defs,
