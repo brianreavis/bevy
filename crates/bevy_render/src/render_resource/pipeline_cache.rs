@@ -575,6 +575,13 @@ impl PipelineCache {
         // BEVY_SHADER_HARVEST_DIR is set.
         let mut descriptor = descriptor;
         maybe_harvest_render(id, &mut descriptor);
+        if let Some(excess) = exceeds_stage_limits(
+            &descriptor.layout,
+            &self.device.limits(),
+            descriptor.label.as_deref().unwrap_or("unlabeled"),
+        ) {
+            return CachedPipelineState::Err(PipelineCacheError::ExceedsDeviceLimits(excess));
+        }
 
         let device = self.device.clone();
         let shader_cache = self.shader_cache.clone();
@@ -748,6 +755,13 @@ impl PipelineCache {
         id: CachedPipelineId,
         descriptor: ComputePipelineDescriptor,
     ) -> CachedPipelineState {
+        if let Some(excess) = exceeds_stage_limits(
+            &descriptor.layout,
+            &self.device.limits(),
+            descriptor.label.as_deref().unwrap_or("unlabeled"),
+        ) {
+            return CachedPipelineState::Err(PipelineCacheError::ExceedsDeviceLimits(excess));
+        }
         // build-time shader harvest — see
         // `start_create_render_pipeline`.
         let mut descriptor = descriptor;
@@ -920,6 +934,10 @@ impl PipelineCache {
                     error!("failed to create shader module: {}", description);
                     return;
                 }
+                PipelineCacheError::ExceedsDeviceLimits(description) => {
+                    error!("pipeline not created: {}", description);
+                    return;
+                }
             },
 
             CachedPipelineState::Ok(_) => return,
@@ -1042,4 +1060,56 @@ fn create_pipeline_task(
         Ok(pipeline) => CachedPipelineState::Ok(pipeline),
         Err(err) => CachedPipelineState::Err(err),
     }
+}
+
+/// Which per-stage binding limit of this device a pipeline layout exceeds, if
+/// any. wgpu reports the same as a validation error, and the default error
+/// handler makes those fatal: a pipeline the device cannot run aborted the
+/// process (an adapter with a lower limit than the one the layouts were
+/// written against, such as a simulator), where a shader that cannot compile
+/// only fails that pipeline. Checked up front, it fails the same way.
+fn exceeds_stage_limits(
+    layouts: &[BindGroupLayoutDescriptor],
+    limits: &wgpu::Limits,
+    label: &str,
+) -> Option<String> {
+    use wgpu::{BindingType, BufferBindingType, ShaderStages};
+    for (stage, name) in [
+        (ShaderStages::VERTEX, "vertex"),
+        (ShaderStages::FRAGMENT, "fragment"),
+        (ShaderStages::COMPUTE, "compute"),
+    ] {
+        let (mut sampled, mut samplers, mut storage_textures, mut storage_buffers, mut uniforms) =
+            (0u32, 0u32, 0u32, 0u32, 0u32);
+        for entry in layouts.iter().flat_map(|layout| layout.entries.iter()) {
+            if !entry.visibility.contains(stage) {
+                continue;
+            }
+            let count = entry.count.map_or(1, |c| c.get());
+            match entry.ty {
+                BindingType::Texture { .. } => sampled += count,
+                BindingType::Sampler(_) => samplers += count,
+                BindingType::StorageTexture { .. } => storage_textures += count,
+                BindingType::Buffer { ty: BufferBindingType::Storage { .. }, .. } => {
+                    storage_buffers += count;
+                }
+                BindingType::Buffer { ty: BufferBindingType::Uniform, .. } => uniforms += count,
+                _ => {}
+            }
+        }
+        for (kind, count, limit) in [
+            ("sampled textures", sampled, limits.max_sampled_textures_per_shader_stage),
+            ("samplers", samplers, limits.max_samplers_per_shader_stage),
+            ("storage textures", storage_textures, limits.max_storage_textures_per_shader_stage),
+            ("storage buffers", storage_buffers, limits.max_storage_buffers_per_shader_stage),
+            ("uniform buffers", uniforms, limits.max_uniform_buffers_per_shader_stage),
+        ] {
+            if count > limit {
+                return Some(format!(
+                    "`{label}` binds {count} {kind} in the {name} stage; this device allows {limit}"
+                ));
+            }
+        }
+    }
+    None
 }

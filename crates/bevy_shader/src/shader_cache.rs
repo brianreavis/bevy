@@ -472,6 +472,10 @@ pub enum PipelineCacheError {
     ShaderImportNotYetAvailable,
     #[error("Could not create shader module: {0}")]
     CreateShaderModule(String),
+    /// The pipeline's layout binds more of some resource in a stage than the
+    /// device allows.
+    #[error("Pipeline exceeds the device's limits: {0}")]
+    ExceedsDeviceLimits(String),
 }
 
 // TODO: This needs to be kept up to date with the capabilities in the `create_validator` function in wgpu-core
