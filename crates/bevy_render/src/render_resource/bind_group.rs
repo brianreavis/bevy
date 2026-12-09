@@ -9,6 +9,7 @@ use bevy_ecs::system::{SystemParam, SystemParamItem};
 use bevy_render::render_resource::BindGroupLayoutDescriptor;
 pub use bevy_render_macros::AsBindGroup;
 use bevy_utils::define_atomic_id;
+use alloc::sync::Arc;
 use core::ops::Deref;
 use encase::ShaderType;
 use thiserror::Error;
@@ -33,6 +34,9 @@ define_atomic_id!(BindGroupId);
 pub struct BindGroup {
     id: BindGroupId,
     value: WgpuWrapper<wgpu::BindGroup>,
+    /// Set for a bind group of a layout trimmed to usage: what it binds, to
+    /// build the variant each pipeline's trimmed layout needs.
+    trim: Option<Arc<TrimSource>>,
 }
 
 impl BindGroup {
@@ -40,6 +44,139 @@ impl BindGroup {
     #[inline]
     pub fn id(&self) -> BindGroupId {
         self.id
+    }
+
+    /// Whether this bind group adapts to each pipeline's trimmed layout
+    /// (see [`RenderDevice::create_trimmable_bind_group`]).
+    #[inline]
+    pub fn is_trimmable(&self) -> bool {
+        self.trim.is_some()
+    }
+
+    /// What to bind at `index` for `pipeline`: the variant for its trimmed
+    /// layout there, or this bind group. A pass that binds outside
+    /// [`TrackedRenderPass`](crate::render_phase::TrackedRenderPass), which
+    /// does this itself, must bind this.
+    pub fn for_pipeline(&self, pipeline: &super::RenderPipeline, index: usize) -> BindGroup {
+        match (&self.trim, pipeline.trimmed_layout(index)) {
+            (Some(trim), Some(layout)) => trim.variant(layout),
+            _ => self.clone(),
+        }
+    }
+
+    /// The variant of this trimmable bind group for `layout`.
+    pub(crate) fn variant_for(&self, layout: &super::TrimmedBindGroupLayout) -> Option<BindGroup> {
+        self.trim.as_ref().map(|trim| trim.variant(layout))
+    }
+
+    pub(crate) fn with_trim_source(mut self, trim: TrimSource) -> Self {
+        self.trim = Some(Arc::new(trim));
+        self
+    }
+}
+
+/// An entry's resource, owned, so a trimmed variant can be created later.
+#[derive(Clone, Debug)]
+enum TrimResource {
+    Buffer(wgpu::Buffer, wgpu::BufferAddress, Option<wgpu::BufferSize>),
+    Sampler(wgpu::Sampler),
+    TextureView(wgpu::TextureView),
+    TextureViewArray(Vec<wgpu::TextureView>),
+    SamplerArray(Vec<wgpu::Sampler>),
+}
+
+/// What a trimmable bind group binds, and the variants built from it.
+pub(crate) struct TrimSource {
+    device: RenderDevice,
+    label: Option<String>,
+    entries: Vec<(u32, TrimResource)>,
+    variants: std::sync::Mutex<bevy_platform::collections::HashMap<super::BindGroupLayoutId, BindGroup>>,
+}
+
+impl core::fmt::Debug for TrimSource {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("TrimSource")
+            .field("label", &self.label)
+            .field("entries", &self.entries)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TrimSource {
+    /// `None` if an entry's resource cannot be held (a buffer array, an
+    /// acceleration structure): such a bind group binds whole.
+    pub(crate) fn new(device: &RenderDevice, label: Option<&str>, entries: &[BindGroupEntry]) -> Option<Self> {
+        let entries = entries
+            .iter()
+            .map(|entry| {
+                let resource = match &entry.resource {
+                    BindingResource::Buffer(binding) => {
+                        TrimResource::Buffer(binding.buffer.clone(), binding.offset, binding.size)
+                    }
+                    BindingResource::Sampler(sampler) => TrimResource::Sampler((*sampler).clone()),
+                    BindingResource::TextureView(view) => TrimResource::TextureView((*view).clone()),
+                    BindingResource::TextureViewArray(views) => {
+                        TrimResource::TextureViewArray(views.iter().map(|v| (*v).clone()).collect())
+                    }
+                    BindingResource::SamplerArray(samplers) => {
+                        TrimResource::SamplerArray(samplers.iter().map(|s| (*s).clone()).collect())
+                    }
+                    _ => return None,
+                };
+                Some((entry.binding, resource))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self {
+            device: device.clone(),
+            label: label.map(str::to_owned),
+            entries,
+            variants: Default::default(),
+        })
+    }
+
+    fn variant(&self, layout: &super::TrimmedBindGroupLayout) -> BindGroup {
+        let mut variants = self.variants.lock().unwrap();
+        if let Some(variant) = variants.get(&layout.layout.id()) {
+            return variant.clone();
+        }
+        let kept: Vec<&(u32, TrimResource)> = self
+            .entries
+            .iter()
+            .filter(|(binding, _)| layout.bindings.binary_search(binding).is_ok())
+            .collect();
+        let view_arrays: Vec<Vec<&wgpu::TextureView>> = kept
+            .iter()
+            .map(|(_, resource)| match resource {
+                TrimResource::TextureViewArray(views) => views.iter().collect(),
+                _ => Vec::new(),
+            })
+            .collect();
+        let sampler_arrays: Vec<Vec<&wgpu::Sampler>> = kept
+            .iter()
+            .map(|(_, resource)| match resource {
+                TrimResource::SamplerArray(samplers) => samplers.iter().collect(),
+                _ => Vec::new(),
+            })
+            .collect();
+        let entries: Vec<BindGroupEntry> = kept
+            .iter()
+            .enumerate()
+            .map(|(i, (binding, resource))| BindGroupEntry {
+                binding: *binding,
+                resource: match resource {
+                    TrimResource::Buffer(buffer, offset, size) => {
+                        BindingResource::Buffer(wgpu::BufferBinding { buffer, offset: *offset, size: *size })
+                    }
+                    TrimResource::Sampler(sampler) => BindingResource::Sampler(sampler),
+                    TrimResource::TextureView(view) => BindingResource::TextureView(view),
+                    TrimResource::TextureViewArray(_) => BindingResource::TextureViewArray(&view_arrays[i]),
+                    TrimResource::SamplerArray(_) => BindingResource::SamplerArray(&sampler_arrays[i]),
+                },
+            })
+            .collect();
+        let variant = self.device.create_bind_group(self.label.as_deref(), &layout.layout, &entries);
+        variants.insert(layout.layout.id(), variant.clone());
+        variant
     }
 }
 
@@ -62,6 +199,7 @@ impl From<wgpu::BindGroup> for BindGroup {
         BindGroup {
             id: BindGroupId::new(),
             value: WgpuWrapper::new(value),
+            trim: None,
         }
     }
 }
@@ -595,10 +733,10 @@ pub trait AsBindGroup {
     where
         Self: Sized,
     {
-        BindGroupLayoutDescriptor {
-            label: Self::label().into(),
-            entries: Self::bind_group_layout_entries(render_device, false),
-        }
+        BindGroupLayoutDescriptor::new(
+            Self::label(),
+            &Self::bind_group_layout_entries(render_device, false),
+        )
     }
 
     /// Returns a vec of bind group layout entries.

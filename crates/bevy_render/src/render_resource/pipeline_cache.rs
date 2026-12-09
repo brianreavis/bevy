@@ -575,28 +575,11 @@ impl PipelineCache {
         // BEVY_SHADER_HARVEST_DIR is set.
         let mut descriptor = descriptor;
         maybe_harvest_render(id, &mut descriptor);
-        if let Some(excess) = exceeds_stage_limits(
-            &descriptor.layout,
-            &self.device.limits(),
-            descriptor.label.as_deref().unwrap_or("unlabeled"),
-        ) {
-            return CachedPipelineState::Err(PipelineCacheError::ExceedsDeviceLimits(excess));
-        }
 
         let device = self.device.clone();
         let shader_cache = self.shader_cache.clone();
         let layout_cache = self.layout_cache.clone();
-        let mut bindgroup_layout_cache = self.bindgroup_layout_cache.lock().unwrap();
-        let bind_group_layout = descriptor
-            .layout
-            .iter()
-            .map(|bind_group_layout_descriptor| {
-                bindgroup_layout_cache
-                    .get(&self.device, bind_group_layout_descriptor)
-                    .clone()
-            })
-            .collect::<Vec<_>>();
-        drop(bindgroup_layout_cache);
+        let bindgroup_layout_cache = self.bindgroup_layout_cache.clone();
 
         let precompiled_shaders = self.precompiled_shaders.clone();
         let mut timing = compile_timing::PipelineTiming::queued();
@@ -615,13 +598,16 @@ impl PipelineCache {
                 // use the runtime path.
                 let has_explicit_layout =
                     !descriptor.layout.is_empty() || descriptor.immediate_size != 0;
+                // A precompiled stage was generated against trimmed layouts:
+                // with trimming off, every stage compiles at runtime.
+                let trim = layout_trim_enabled();
                 let precompiled_vertex = precompiled_shaders
                     .as_deref()
-                    .filter(|_| has_explicit_layout)
+                    .filter(|_| has_explicit_layout && trim)
                     .and_then(|table| table.lookup_render_vertex(&device, &descriptor));
                 let precompiled_fragment = precompiled_shaders
                     .as_deref()
-                    .filter(|_| has_explicit_layout)
+                    .filter(|_| has_explicit_layout && trim)
                     .and_then(|table| table.lookup_render_fragment(&device, &descriptor));
                 // Both stages come from the bundle or neither does. wgpu
                 // checks the fragment's inputs against the vertex stage's
@@ -640,34 +626,118 @@ impl PipelineCache {
                 let mut shader_cache = shader_cache.lock().unwrap();
                 let mut layout_cache = layout_cache.lock().unwrap();
 
-                let vertex_module = match &precompiled_vertex {
-                    Some(hit) => hit.module.clone(),
-                    None => match shader_cache.get(
-                        &device,
-                        id,
-                        descriptor.vertex.shader.id(),
-                        &descriptor.vertex.shader_defs,
-                    ) {
-                        Ok(module) => module,
-                        Err(err) => return Err(err),
-                    },
-                };
-
-                let fragment_module = match &descriptor.fragment {
-                    Some(fragment) => match &precompiled_fragment {
-                        Some(hit) => Some(hit.module.clone()),
-                        None => match shader_cache.get(
+                let (vertex_module, vertex_usage) = match &precompiled_vertex {
+                    Some(hit) => (hit.module.clone(), hit.bindings.clone()),
+                    None => {
+                        let (module, usage) = shader_cache.get_with_usage(
                             &device,
                             id,
-                            fragment.shader.id(),
-                            &fragment.shader_defs,
-                        ) {
-                            Ok(module) => Some(module),
-                            Err(err) => return Err(err),
-                        },
-                    },
-                    None => None,
+                            descriptor.vertex.shader.id(),
+                            &descriptor.vertex.shader_defs,
+                        )?;
+                        let usage = usage.and_then(|usage| {
+                            usage
+                                .bindings(descriptor.vertex.entry_point.as_deref(), ShaderStage::Vertex)
+                                .map(<[_]>::to_vec)
+                        });
+                        (module, usage)
+                    }
                 };
+
+                let (fragment_module, fragment_usage) = match &descriptor.fragment {
+                    Some(fragment) => match &precompiled_fragment {
+                        Some(hit) => (Some(hit.module.clone()), hit.bindings.clone()),
+                        None => {
+                            let (module, usage) = shader_cache.get_with_usage(
+                                &device,
+                                id,
+                                fragment.shader.id(),
+                                &fragment.shader_defs,
+                            )?;
+                            let usage = usage.and_then(|usage| {
+                                usage
+                                    .bindings(fragment.entry_point.as_deref(), ShaderStage::Fragment)
+                                    .map(<[_]>::to_vec)
+                            });
+                            (Some(module), usage)
+                        }
+                    },
+                    None => (None, None),
+                };
+                if let Some(bindings) = &vertex_usage {
+                    record_stage_usage(descriptor.label.as_deref(), "vertex", bindings);
+                }
+                if let Some(bindings) = &fragment_usage {
+                    record_stage_usage(descriptor.label.as_deref(), "fragment", bindings);
+                }
+
+                // Layouts marked to be trimmed to usage, narrowed to what the
+                // stages read. Only where both stages' usage is known: a
+                // binding read by a stage that reported none would be left
+                // out from under it.
+                let usage_known = trim
+                    && vertex_usage.is_some()
+                    && (descriptor.fragment.is_none() || fragment_usage.is_some());
+                let mut layouts = descriptor.layout.clone();
+                let mut trimmed_groups: Vec<bool> = vec![false; layouts.len()];
+                if usage_known {
+                    let reads = |usage: &Option<Vec<(u32, u32)>>, group: u32, binding: u32| {
+                        usage
+                            .as_ref()
+                            .is_some_and(|bindings| bindings.binary_search(&(group, binding)).is_ok())
+                    };
+                    for (group, layout) in descriptor.layout.iter().enumerate() {
+                        if !layout.trim_to_usage {
+                            continue;
+                        }
+                        let used = |binding: u32| {
+                            let mut stages = ShaderStages::NONE;
+                            if reads(&vertex_usage, group as u32, binding) {
+                                stages |= ShaderStages::VERTEX;
+                            }
+                            if reads(&fragment_usage, group as u32, binding) {
+                                stages |= ShaderStages::FRAGMENT;
+                            }
+                            stages
+                        };
+                        if let Some(trimmed) = layout.trim(used) {
+                            layouts[group] = trimmed;
+                            trimmed_groups[group] = true;
+                        }
+                    }
+                }
+                if let Some(excess) = exceeds_stage_limits(
+                    &layouts,
+                    &device.limits(),
+                    descriptor.label.as_deref().unwrap_or("unlabeled"),
+                ) {
+                    return Err(PipelineCacheError::ExceedsDeviceLimits(excess));
+                }
+                let bind_group_layout = {
+                    let mut cache = bindgroup_layout_cache.lock().unwrap();
+                    layouts
+                        .iter()
+                        .map(|layout| cache.get(&device, layout).clone())
+                        .collect::<Vec<_>>()
+                };
+                let trimmed_layouts: Option<Arc<[Option<TrimmedBindGroupLayout>]>> =
+                    trimmed_groups.iter().any(|t| *t).then(|| {
+                        trimmed_groups
+                            .iter()
+                            .enumerate()
+                            .map(|(group, trimmed)| {
+                                trimmed.then(|| TrimmedBindGroupLayout {
+                                    layout: bind_group_layout[group].clone(),
+                                    bindings: {
+                                        let mut bindings: Vec<u32> =
+                                            layouts[group].entries.iter().map(|e| e.binding).collect();
+                                        bindings.sort_unstable();
+                                        bindings.into()
+                                    },
+                                })
+                            })
+                            .collect()
+                    });
 
                 let layout = if descriptor.layout.is_empty() && descriptor.immediate_size == 0 {
                     None
@@ -743,6 +813,10 @@ impl PipelineCache {
                 };
 
                 let pipeline = device.create_render_pipeline(&descriptor);
+                let pipeline = match trimmed_layouts {
+                    Some(trimmed) => pipeline.with_trimmed_layouts(trimmed),
+                    None => pipeline,
+                };
                 timing.finish(descriptor.label, all_precompiled);
                 Ok(Pipeline::RenderPipeline(pipeline))
             },
@@ -1062,6 +1136,13 @@ fn create_pipeline_task(
     }
 }
 
+/// `BEVY_NO_LAYOUT_TRIM`: bind every layout whole, for comparing what
+/// trimming to usage changes. Precompiled stages are not served then.
+fn layout_trim_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("BEVY_NO_LAYOUT_TRIM").is_none())
+}
+
 /// Which per-stage binding limit of this device a pipeline layout exceeds, if
 /// any. wgpu reports the same as a validation error, and the default error
 /// handler makes those fatal: a pipeline the device cannot run aborted the
@@ -1097,16 +1178,57 @@ fn exceeds_stage_limits(
                 _ => {}
             }
         }
+        // `BEVY_MAX_SAMPLED_TEXTURES_PER_STAGE`: check against a lower limit
+        // than the device's, to find on a desktop what an adapter with that
+        // limit would refuse.
+        let sampled_limit = std::env::var("BEVY_MAX_SAMPLED_TEXTURES_PER_STAGE")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .map_or(limits.max_sampled_textures_per_shader_stage, |cap| {
+                cap.min(limits.max_sampled_textures_per_shader_stage)
+            });
         for (kind, count, limit) in [
-            ("sampled textures", sampled, limits.max_sampled_textures_per_shader_stage),
+            ("sampled textures", sampled, sampled_limit),
             ("samplers", samplers, limits.max_samplers_per_shader_stage),
             ("storage textures", storage_textures, limits.max_storage_textures_per_shader_stage),
             ("storage buffers", storage_buffers, limits.max_storage_buffers_per_shader_stage),
             ("uniform buffers", uniforms, limits.max_uniform_buffers_per_shader_stage),
         ] {
             if count > limit {
+                // Per group, so the layout to trim is evident.
+                let per_group: Vec<String> = layouts
+                    .iter()
+                    .enumerate()
+                    .map(|(group, layout)| {
+                        let n: u32 = layout
+                            .entries
+                            .iter()
+                            .filter(|entry| {
+                                entry.visibility.contains(stage)
+                                    && match (kind, entry.ty) {
+                                        ("sampled textures", BindingType::Texture { .. })
+                                        | ("samplers", BindingType::Sampler(_))
+                                        | ("storage textures", BindingType::StorageTexture { .. }) => true,
+                                        (
+                                            "storage buffers",
+                                            BindingType::Buffer { ty: BufferBindingType::Storage { .. }, .. },
+                                        ) => true,
+                                        (
+                                            "uniform buffers",
+                                            BindingType::Buffer { ty: BufferBindingType::Uniform, .. },
+                                        ) => true,
+                                        _ => false,
+                                    }
+                            })
+                            .map(|entry| entry.count.map_or(1, |c| c.get()))
+                            .sum();
+                        format!("{group}: {n} ({})", layout.label)
+                    })
+                    .collect();
                 return Some(format!(
-                    "`{label}` binds {count} {kind} in the {name} stage; this device allows {limit}"
+                    "`{label}` binds {count} {kind} in the {name} stage; this device allows {limit} \
+                     (by group: {})",
+                    per_group.join(", ")
                 ));
             }
         }

@@ -1,5 +1,5 @@
 use crate::renderer::WgpuWrapper;
-use alloc::borrow::Cow;
+use alloc::{borrow::Cow, sync::Arc};
 use bevy_asset::Handle;
 use bevy_mesh::VertexBufferLayout;
 use bevy_shader::{Shader, ShaderDefVal};
@@ -21,12 +21,34 @@ define_atomic_id!(RenderPipelineId);
 pub struct RenderPipeline {
     id: RenderPipelineId,
     value: WgpuWrapper<wgpu::RenderPipeline>,
+    /// Per bind group index, the layout this pipeline was built with where
+    /// it differs from the one its descriptor named (a layout
+    /// [trimmed to usage](BindGroupLayoutDescriptor::trimmed_to_usage)).
+    trimmed: Option<Arc<[Option<TrimmedBindGroupLayout>]>>,
 }
 
 impl RenderPipeline {
     #[inline]
     pub fn id(&self) -> RenderPipelineId {
         self.id
+    }
+
+    /// The trimmed layout this pipeline binds at `index`, if its layout
+    /// there was trimmed.
+    #[inline]
+    pub fn trimmed_layout(&self, index: usize) -> Option<&TrimmedBindGroupLayout> {
+        self.trimmed.as_deref()?.get(index)?.as_ref()
+    }
+
+    /// Every group index's trimmed layout.
+    #[inline]
+    pub fn trimmed_layouts(&self) -> Option<&Arc<[Option<TrimmedBindGroupLayout>]>> {
+        self.trimmed.as_ref()
+    }
+
+    pub(crate) fn with_trimmed_layouts(mut self, trimmed: Arc<[Option<TrimmedBindGroupLayout>]>) -> Self {
+        self.trimmed = Some(trimmed);
+        self
     }
 }
 
@@ -35,6 +57,7 @@ impl From<wgpu::RenderPipeline> for RenderPipeline {
         RenderPipeline {
             id: RenderPipelineId::new(),
             value: WgpuWrapper::new(value),
+            trimmed: None,
         }
     }
 }
@@ -91,6 +114,8 @@ pub struct BindGroupLayoutDescriptor {
     /// Debug label of the bind group layout descriptor. This will show up in graphics debuggers for easy identification.
     pub label: Cow<'static, str>,
     pub entries: Vec<BindGroupLayoutEntry>,
+    /// See [`Self::trimmed_to_usage`].
+    pub trim_to_usage: bool,
 }
 
 impl BindGroupLayoutDescriptor {
@@ -98,8 +123,66 @@ impl BindGroupLayoutDescriptor {
         Self {
             label: label.into(),
             entries: entries.into(),
+            trim_to_usage: false,
         }
     }
+
+    /// A layout each pipeline narrows to what its shaders read: textures,
+    /// samplers and storage textures no stage reads are left out, and the
+    /// rest are visible only to the stages that read them. Buffers stay as
+    /// declared, so dynamic offsets are unchanged.
+    ///
+    /// For a wide layout shared by many pipelines that each read a part of
+    /// it. Every binding counts against the device's per-stage limits
+    /// whether a shader reads it or not, and on an adapter with low limits
+    /// (16 to 23 sampled textures per stage) the whole layout does not fit
+    /// where each pipeline's part does. A bind group for it must be created
+    /// with [`RenderDevice::create_trimmable_bind_group`], which binds the
+    /// variant each pipeline's layout needs.
+    ///
+    /// Takes effect only where every stage's usage is known (shaders
+    /// composed from WGSL, or precompiled ones whose manifest records it);
+    /// elsewhere the pipeline binds the layout whole.
+    ///
+    /// [`RenderDevice::create_trimmable_bind_group`]: crate::renderer::RenderDevice::create_trimmable_bind_group
+    pub fn trimmed_to_usage(mut self) -> Self {
+        self.trim_to_usage = true;
+        self
+    }
+
+    /// This layout narrowed to `used` (per entry, the stages that read it),
+    /// or `None` if nothing changes.
+    pub(crate) fn trim(&self, used: impl Fn(u32) -> wgpu::ShaderStages) -> Option<Self> {
+        let mut changed = false;
+        let entries: Vec<BindGroupLayoutEntry> = self
+            .entries
+            .iter()
+            .filter_map(|entry| {
+                if matches!(entry.ty, wgpu::BindingType::Buffer { .. }) {
+                    return Some(*entry);
+                }
+                let visibility = entry.visibility & used(entry.binding);
+                if visibility != entry.visibility {
+                    changed = true;
+                }
+                (!visibility.is_empty()).then_some(BindGroupLayoutEntry { visibility, ..*entry })
+            })
+            .collect();
+        changed.then(|| Self {
+            label: format!("{} (trimmed)", self.label).into(),
+            entries,
+            trim_to_usage: false,
+        })
+    }
+}
+
+/// A layout a pipeline was built with in place of one
+/// [trimmed to usage](BindGroupLayoutDescriptor::trimmed_to_usage).
+#[derive(Clone, Debug)]
+pub struct TrimmedBindGroupLayout {
+    pub layout: super::BindGroupLayout,
+    /// The bindings it keeps, ascending.
+    pub bindings: Arc<[u32]>,
 }
 
 /// Describes a render (graphics) pipeline.

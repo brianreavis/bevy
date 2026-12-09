@@ -39,9 +39,69 @@ pub enum ShaderCacheSource<'a> {
 
 pub type CachedPipelineId = usize;
 
+/// The resource bindings each entry point of a composed shader reads, as
+/// `(group, binding)`. Known only for shaders composed from WGSL here; a
+/// SPIR-V or WESL source reports none, and a pipeline built from one binds
+/// its layouts whole.
+#[derive(Clone, Debug, Default)]
+pub struct ShaderBindingUsage {
+    entry_points: Vec<(String, naga::ShaderStage, Vec<(u32, u32)>)>,
+}
+
+impl ShaderBindingUsage {
+    fn of(module: &naga::Module, capabilities: Capabilities) -> Option<Self> {
+        let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), capabilities)
+            .validate(module)
+            .inspect_err(|err| {
+                // The pipeline then binds its layouts whole.
+                tracing::warn!("binding usage not reflected (layouts bind whole): {err:?}");
+            })
+            .ok()?;
+        let entry_points = module
+            .entry_points
+            .iter()
+            .enumerate()
+            .map(|(index, entry_point)| {
+                let uses = info.get_entry_point(index);
+                let mut bindings: Vec<(u32, u32)> = module
+                    .global_variables
+                    .iter()
+                    .filter(|(handle, _)| !uses[*handle].is_empty())
+                    .filter_map(|(_, var)| var.binding.as_ref().map(|b| (b.group, b.binding)))
+                    .collect();
+                bindings.sort_unstable();
+                (entry_point.name.clone(), entry_point.stage, bindings)
+            })
+            .collect();
+        Some(Self { entry_points })
+    }
+
+    /// From bindings recorded elsewhere (a precompiled shader's manifest).
+    pub fn from_entry_point(name: String, stage: naga::ShaderStage, bindings: Vec<(u32, u32)>) -> Self {
+        Self {
+            entry_points: vec![(name, stage, bindings)],
+        }
+    }
+
+    /// The bindings `entry_point` reads, or the only entry point of `stage`
+    /// when none is named; `None` when that is ambiguous or absent.
+    pub fn bindings(&self, entry_point: Option<&str>, stage: naga::ShaderStage) -> Option<&[(u32, u32)]> {
+        let mut candidates = self
+            .entry_points
+            .iter()
+            .filter(|(name, s, _)| *s == stage && entry_point.is_none_or(|e| e == name));
+        let (_, _, bindings) = candidates.next()?;
+        if entry_point.is_none() && candidates.next().is_some() {
+            return None;
+        }
+        Some(bindings)
+    }
+}
+
 struct ShaderData<ShaderModule> {
     pipelines: HashSet<CachedPipelineId>,
-    processed_shaders: HashMap<Box<[ShaderDefVal]>, Arc<ShaderModule>>,
+    processed_shaders:
+        HashMap<Box<[ShaderDefVal]>, (Arc<ShaderModule>, Option<Arc<ShaderBindingUsage>>)>,
     resolved_imports: HashMap<ShaderImport, AssetId<Shader>>,
     dependents: HashSet<AssetId<Shader>>,
 }
@@ -199,6 +259,18 @@ impl<ShaderModule, RenderDevice> ShaderCache<ShaderModule, RenderDevice> {
         id: AssetId<Shader>,
         shader_defs: &[ShaderDefVal],
     ) -> Result<Arc<ShaderModule>, PipelineCacheError> {
+        self.get_with_usage(render_device, pipeline, id, shader_defs)
+            .map(|(module, _)| module)
+    }
+
+    /// [`Self::get`], with which bindings each entry point reads.
+    pub fn get_with_usage(
+        &mut self,
+        render_device: &RenderDevice,
+        pipeline: CachedPipelineId,
+        id: AssetId<Shader>,
+        shader_defs: &[ShaderDefVal],
+    ) -> Result<(Arc<ShaderModule>, Option<Arc<ShaderBindingUsage>>), PipelineCacheError> {
         let shader = self
             .shaders
             .get(&id)
@@ -224,6 +296,7 @@ impl<ShaderModule, RenderDevice> ShaderCache<ShaderModule, RenderDevice> {
         let module = match data.processed_shaders.entry_ref(shader_defs) {
             EntryRef::Occupied(entry) => entry.into_mut(),
             EntryRef::Vacant(entry) => {
+                let mut usage = None;
                 debug!(
                     "processing shader {}, with shader defs {:?}",
                     id, shader_defs
@@ -309,6 +382,8 @@ impl<ShaderModule, RenderDevice> ShaderCache<ShaderModule, RenderDevice> {
                         // only emits (and the driver only compiles) what
                         // the entry points actually reach.
                         naga::compact::compact(&mut naga, naga::compact::KeepUnused::No);
+                        usage = ShaderBindingUsage::of(&naga, self.composer.capabilities)
+                            .map(Arc::new);
 
                         #[cfg(not(feature = "decoupled_naga"))]
                         {
@@ -336,7 +411,7 @@ impl<ShaderModule, RenderDevice> ShaderCache<ShaderModule, RenderDevice> {
                 let shader_module =
                     (self.load_module)(render_device, shader_source, &shader.validate_shader)?;
 
-                entry.insert(Arc::new(shader_module))
+                entry.insert((Arc::new(shader_module), usage))
             }
         };
 
@@ -631,3 +706,4 @@ fn get_capabilities(features: Features, downlevel: DownlevelFlags) -> Capabiliti
 
     capabilities
 }
+

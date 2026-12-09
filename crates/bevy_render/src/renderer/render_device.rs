@@ -158,6 +158,26 @@ impl RenderDevice {
         BindGroup::from(wgpu_bind_group)
     }
 
+    /// A bind group for a layout
+    /// [trimmed to usage](crate::render_resource::BindGroupLayoutDescriptor::trimmed_to_usage),
+    /// created with the full layout. Bound through a
+    /// [`TrackedRenderPass`](crate::render_phase::TrackedRenderPass), it binds
+    /// the variant each pipeline's trimmed layout needs, built on first use
+    /// and kept with it.
+    pub fn create_trimmable_bind_group<'a>(
+        &self,
+        label: impl Into<wgpu::Label<'a>>,
+        layout: &'a BindGroupLayout,
+        entries: &'a [BindGroupEntry<'a>],
+    ) -> BindGroup {
+        let label = label.into();
+        let bind_group = self.create_bind_group(label, layout, entries);
+        match crate::render_resource::TrimSource::new(self, label, entries) {
+            Some(trim) => bind_group.with_trim_source(trim),
+            None => bind_group,
+        }
+    }
+
     /// Creates a [`BindGroupLayout`](wgpu::BindGroupLayout).
     #[inline]
     pub fn create_bind_group_layout<'a>(

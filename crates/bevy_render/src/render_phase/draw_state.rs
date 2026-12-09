@@ -2,12 +2,14 @@ use crate::{
     diagnostic::internal::{Pass, PassKind, WritePipelineStatistics, WriteTimestamp},
     render_resource::{
         BindGroup, BindGroupId, Buffer, BufferId, BufferSlice, RenderPipeline, RenderPipelineId,
+        TrimmedBindGroupLayout,
     },
     renderer::RenderDevice,
 };
 use bevy_camera::Viewport;
 use bevy_color::LinearRgba;
 use bevy_utils::default;
+use alloc::sync::Arc;
 use core::ops::Range;
 use wgpu::{IndexFormat, QuerySet, RenderPass};
 
@@ -132,6 +134,19 @@ impl DrawState {
 pub struct TrackedRenderPass<'a> {
     pass: RenderPass<'a>,
     state: DrawState,
+    /// The current pipeline's trimmed layouts, per group index.
+    trimmed: Option<Arc<[Option<TrimmedBindGroupLayout>]>>,
+    /// Per group index, the trimmable bind group last set there: rebound as
+    /// the variant each later pipeline needs.
+    trimmable: Vec<Option<TrimmableSlot>>,
+}
+
+/// A trimmable bind group set at a group index, and the pipeline its bound
+/// variant was chosen for.
+struct TrimmableSlot {
+    bind_group: BindGroup,
+    offsets: Vec<u32>,
+    resolved_for: Option<RenderPipelineId>,
 }
 
 impl<'a> TrackedRenderPass<'a> {
@@ -147,6 +162,8 @@ impl<'a> TrackedRenderPass<'a> {
                 ..default()
             },
             pass,
+            trimmed: None,
+            trimmable: (0..max_bind_groups).map(|_| None).collect(),
         }
     }
 
@@ -156,6 +173,8 @@ impl<'a> TrackedRenderPass<'a> {
     /// some redundant pipeline operations may not be skipped.
     pub fn wgpu_pass(&mut self) -> &mut RenderPass<'a> {
         self.state.reset_tracking();
+        self.trimmed = None;
+        self.trimmable.iter_mut().for_each(|slot| *slot = None);
         &mut self.pass
     }
 
@@ -170,6 +189,46 @@ impl<'a> TrackedRenderPass<'a> {
         }
         self.pass.set_pipeline(pipeline);
         self.state.set_pipeline(pipeline.id());
+        self.trimmed = pipeline.trimmed_layouts().cloned();
+    }
+
+    /// Rebinds each trimmable group still bound as the variant for an
+    /// earlier pipeline, as the variant for this one. Done at the draw, not
+    /// when the pipeline changes: by then the draw's commands have set the
+    /// groups it binds, and any left from an earlier draw is one this
+    /// pipeline shares (its full layout compatible, so its trimmed one too).
+    fn flush_trimmable(&mut self) {
+        for index in 0..self.trimmable.len() {
+            let stale = self.trimmable[index]
+                .as_ref()
+                .is_some_and(|slot| slot.resolved_for != self.state.pipeline);
+            if stale && let Some(TrimmableSlot { bind_group, offsets, .. }) = self.trimmable[index].take() {
+                self.bind_trimmable(index, bind_group, offsets);
+            }
+        }
+    }
+
+    /// Binds the variant of a trimmable `bind_group` the current pipeline's
+    /// layout at `index` needs (the bind group itself where that layout was
+    /// not trimmed, or before any pipeline is set).
+    fn bind_trimmable(&mut self, index: usize, bind_group: BindGroup, offsets: Vec<u32>) {
+        let layout = self
+            .trimmed
+            .as_deref()
+            .and_then(|trimmed| trimmed.get(index)?.as_ref());
+        let resolved = match layout {
+            Some(layout) => bind_group.variant_for(layout).unwrap_or_else(|| bind_group.clone()),
+            None => bind_group.clone(),
+        };
+        if !self.state.is_bind_group_set(index, resolved.id(), &offsets) {
+            self.pass.set_bind_group(index as u32, &resolved, &offsets);
+            self.state.set_bind_group(index, resolved.id(), &offsets);
+        }
+        self.trimmable[index] = Some(TrimmableSlot {
+            bind_group,
+            offsets,
+            resolved_for: self.state.pipeline,
+        });
     }
 
     /// Sets the active bind group for a given bind group index. The bind group layout
@@ -185,6 +244,18 @@ impl<'a> TrackedRenderPass<'a> {
         bind_group: &'a BindGroup,
         dynamic_uniform_indices: &[u32],
     ) {
+        if bind_group.is_trimmable() {
+            let current = self.trimmable[index].as_ref().is_some_and(|slot| {
+                slot.bind_group.id() == bind_group.id()
+                    && slot.offsets == dynamic_uniform_indices
+                    && slot.resolved_for == self.state.pipeline
+            });
+            if !current {
+                self.bind_trimmable(index, bind_group.clone(), dynamic_uniform_indices.to_vec());
+            }
+            return;
+        }
+        self.trimmable[index] = None;
         if self
             .state
             .is_bind_group_set(index, bind_group.id(), dynamic_uniform_indices)
@@ -275,6 +346,7 @@ impl<'a> TrackedRenderPass<'a> {
     pub fn draw(&mut self, vertices: Range<u32>, instances: Range<u32>) {
         #[cfg(feature = "detailed_trace")]
         trace!("draw: {:?} {:?}", vertices, instances);
+        self.flush_trimmable();
         self.pass.draw(vertices, instances);
     }
 
@@ -290,6 +362,7 @@ impl<'a> TrackedRenderPass<'a> {
             base_vertex,
             instances
         );
+        self.flush_trimmable();
         self.pass.draw_indexed(indices, base_vertex, instances);
     }
 
@@ -313,6 +386,7 @@ impl<'a> TrackedRenderPass<'a> {
     pub fn draw_indirect(&mut self, indirect_buffer: &'a Buffer, indirect_offset: u64) {
         #[cfg(feature = "detailed_trace")]
         trace!("draw indirect: {:?} {}", indirect_buffer, indirect_offset);
+        self.flush_trimmable();
         self.pass.draw_indirect(indirect_buffer, indirect_offset);
     }
 
@@ -342,6 +416,7 @@ impl<'a> TrackedRenderPass<'a> {
             indirect_buffer,
             indirect_offset
         );
+        self.flush_trimmable();
         self.pass
             .draw_indexed_indirect(indirect_buffer, indirect_offset);
     }
@@ -376,6 +451,7 @@ impl<'a> TrackedRenderPass<'a> {
             indirect_offset,
             count
         );
+        self.flush_trimmable();
         self.pass
             .multi_draw_indirect(indirect_buffer, indirect_offset, count);
     }
@@ -419,6 +495,7 @@ impl<'a> TrackedRenderPass<'a> {
             count_offset,
             max_count
         );
+        self.flush_trimmable();
         self.pass.multi_draw_indirect_count(
             indirect_buffer,
             indirect_offset,
@@ -460,6 +537,7 @@ impl<'a> TrackedRenderPass<'a> {
             indirect_offset,
             count
         );
+        self.flush_trimmable();
         self.pass
             .multi_draw_indexed_indirect(indirect_buffer, indirect_offset, count);
     }
@@ -505,6 +583,7 @@ impl<'a> TrackedRenderPass<'a> {
             count_offset,
             max_count
         );
+        self.flush_trimmable();
         self.pass.multi_draw_indexed_indirect_count(
             indirect_buffer,
             indirect_offset,

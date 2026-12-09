@@ -305,6 +305,32 @@ pub(crate) fn maybe_harvest_render(
     descriptor.label = Some(tag.into());
 }
 
+/// Harvest hook: records which `(group, binding)`s a pipeline stage reads
+/// (`stage-usage.jsonl`), for the manifest to carry: a precompiled stage of
+/// a pipeline with a layout trimmed to usage is served only with them, so
+/// the runtime narrows the layout as the harvest did. `label` is the
+/// pipeline's harvest tag. No-op unless `BEVY_SHADER_HARVEST_DIR` is set.
+pub(crate) fn record_stage_usage(label: Option<&str>, stage: &str, bindings: &[(u32, u32)]) {
+    let (Some(dir), Some(tag)) = (harvest_dir(), label) else {
+        return;
+    };
+    let bindings: Vec<String> = bindings
+        .iter()
+        .map(|(group, binding)| format!("[{group},{binding}]"))
+        .collect();
+    let line = format!(
+        "{{\"variant_tag\":\"{tag}\",\"stage\":\"{stage}\",\"bindings\":[{}]}}\n",
+        bindings.join(",")
+    );
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("stage-usage.jsonl"))
+    {
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
 /// Harvest hook for compute pipelines — see [`maybe_harvest_render`].
 pub(crate) fn maybe_harvest_compute(
     id: bevy_shader::CachedPipelineId,
@@ -336,6 +362,11 @@ pub struct PrecompiledStageEntry {
     pub msl_hash: String,
     pub entry: String,
     pub wg_size: [u32; 3],
+    /// The `(group, binding)`s the stage reads, ascending, as the harvest
+    /// reflected them: a layout trimmed to usage is narrowed by these, as
+    /// the harvest's was when the MSL was generated. `None` where the
+    /// harvest knew none; such a pipeline binds its layouts whole.
+    pub bindings: Option<Vec<(u32, u32)>>,
 }
 
 /// A stage served from a precompiled `.metallib`: the passthrough module
@@ -345,6 +376,8 @@ pub struct PrecompiledStageEntry {
 pub struct PrecompiledStageHit {
     pub module: Arc<WgpuWrapper<ShaderModule>>,
     pub entry_point: String,
+    /// See [`PrecompiledStageEntry::bindings`].
+    pub bindings: Option<Vec<(u32, u32)>>,
 }
 
 /// One installed bundle: the directory its `<msl_hash>.metallib` blobs live
@@ -596,6 +629,7 @@ impl PrecompiledShaders {
         Some(PrecompiledStageHit {
             module,
             entry_point: entry.entry.clone(),
+            bindings: entry.bindings.clone(),
         })
     }
 }
@@ -609,6 +643,7 @@ mod bundle_tests {
             msl_hash: msl_hash.to_string(),
             entry: "main".to_string(),
             wg_size: [0, 0, 0],
+            bindings: None,
         }
     }
 
