@@ -196,7 +196,14 @@ impl SingleThreadedExecutor {
     fn apply_deferred(&mut self, schedule: &mut SystemSchedule, world: &mut World) {
         for system_index in self.unapplied_systems.ones() {
             let system = &mut schedule.systems[system_index].system;
+            let started = super::timing::start();
             system.apply_deferred(world);
+            super::timing::finish(
+                started,
+                &**system,
+                super::timing::SystemTimingKind::ApplyDeferred,
+                world.id(),
+            );
         }
 
         self.unapplied_systems.clear();

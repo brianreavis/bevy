@@ -815,7 +815,14 @@ fn apply_deferred(
         // SAFETY: none of these systems are running, no other references exist
         let system = &mut unsafe { &mut *systems[system_index].get() }.system;
         let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            let started = super::timing::start();
             system.apply_deferred(world);
+            super::timing::finish(
+                started,
+                &**system,
+                super::timing::SystemTimingKind::ApplyDeferred,
+                world.id(),
+            );
         }));
         if let Err(payload) = res {
             #[cfg(feature = "std")]

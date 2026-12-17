@@ -1,6 +1,10 @@
 #[cfg(feature = "std")]
 mod multi_threaded;
 mod single_threaded;
+mod timing;
+
+pub use self::timing::{set_system_timing_sink, SystemTimingKind, SystemTimingSink};
+pub(crate) use self::timing::schedule_started;
 
 use alloc::{vec, vec::Vec};
 use bevy_utils::prelude::DebugName;
@@ -260,8 +264,10 @@ mod __rust_begin_short_backtrace {
         system: &mut ScheduleSystem,
         world: UnsafeWorldCell,
     ) -> Result<(), RunSystemError> {
+        let started = super::timing::start();
         // SAFETY: Upheld by caller
         let result = unsafe { system.run_unsafe((), world) };
+        super::timing::finish(started, &**system, super::timing::SystemTimingKind::Run, world.id());
         // Call `black_box` to prevent this frame from being tail-call optimized away
         black_box(());
         result
@@ -287,7 +293,9 @@ mod __rust_begin_short_backtrace {
         system: &mut ScheduleSystem,
         world: &mut World,
     ) -> Result<(), RunSystemError> {
+        let started = super::timing::start();
         let result = system.run((), world);
+        super::timing::finish(started, &**system, super::timing::SystemTimingKind::Run, world.id());
         // Call `black_box` to prevent this frame from being tail-call optimized away
         black_box(());
         result
@@ -298,7 +306,9 @@ mod __rust_begin_short_backtrace {
         system: &mut ScheduleSystem,
         world: &mut World,
     ) -> Result<(), RunSystemError> {
+        let started = super::timing::start();
         let result = system.run_without_applying_deferred((), world);
+        super::timing::finish(started, &**system, super::timing::SystemTimingKind::Run, world.id());
         // Call `black_box` to prevent this frame from being tail-call optimized away
         black_box(());
         result

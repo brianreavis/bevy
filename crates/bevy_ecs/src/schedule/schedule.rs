@@ -530,6 +530,7 @@ impl Schedule {
     pub fn run(&mut self, world: &mut World) {
         #[cfg(feature = "trace")]
         let _span = info_span!("schedule", name = ?self.label).entered();
+        super::executor::schedule_started();
 
         world.check_change_ticks();
         self.initialize(world).unwrap_or_else(|e| {
