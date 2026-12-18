@@ -29,6 +29,64 @@ use crate::{
 /// [`CommandBuffer`]: wgpu::CommandBuffer
 pub(crate) struct RenderGraphRunner;
 
+/// `BEVY_LOG_GRAPH_ORDER=1`: logs the order each graph's nodes ran in, with
+/// each node's inputs, the first time and again whenever the order changes.
+///
+/// Two nodes with no edge between them run in whatever order their labels
+/// hash to. That order stays the same from run to run of one build but can
+/// change between builds, even when the change is unrelated code. Compare
+/// the logs of a good build and a bad one to find nodes that swapped.
+fn log_graph_order() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("BEVY_LOG_GRAPH_ORDER").is_ok_and(|v| !v.is_empty() && v != "0")
+    })
+}
+
+fn note_graph_order(
+    graph: &RenderGraph,
+    sub_graph: Option<InternedRenderSubGraph>,
+    order: Vec<InternedRenderLabel>,
+) {
+    static LAST: std::sync::Mutex<Vec<(Option<InternedRenderSubGraph>, Vec<InternedRenderLabel>)>> =
+        std::sync::Mutex::new(Vec::new());
+    let Ok(mut last) = LAST.lock() else {
+        return;
+    };
+    let entry = match last.iter_mut().find(|(graph, _)| *graph == sub_graph) {
+        Some(entry) => entry,
+        None => {
+            last.push((sub_graph, Vec::new()));
+            last.last_mut().expect("just pushed")
+        }
+    };
+    if entry.1 == order {
+        return;
+    }
+    // List each node's inputs too, so one log shows the whole graph.
+    let names: Vec<String> = order
+        .iter()
+        .map(|label| {
+            let inputs: Vec<String> = graph
+                .iter_node_inputs(*label)
+                .map(|inputs| inputs.map(|(_, input)| format!("{:?}", input.label)).collect())
+                .unwrap_or_default();
+            if inputs.is_empty() {
+                format!("{label:?}")
+            } else {
+                format!("{label:?}  <-  [{}]", inputs.join(", "))
+            }
+        })
+        .collect();
+    tracing::info!(
+        "render graph order {:?}: {} nodes\n  {}",
+        sub_graph,
+        names.len(),
+        names.join("\n  ")
+    );
+    entry.1 = order;
+}
+
 #[derive(Error, Debug)]
 pub enum RenderGraphRunnerError {
     #[error(transparent)]
@@ -119,6 +177,7 @@ impl RenderGraphRunner {
     ) -> Result<(), RenderGraphRunnerError> {
         let mut node_outputs: HashMap<InternedRenderLabel, SmallVec<[SlotValue; 4]>> =
             HashMap::default();
+        let mut ran: Option<Vec<InternedRenderLabel>> = log_graph_order().then(Vec::new);
         #[cfg(feature = "trace")]
         let span = if let Some(render_label) = &sub_graph {
             let name = format!("{render_label:?}");
@@ -234,6 +293,9 @@ impl RenderGraphRunner {
                 });
             }
 
+            if let Some(ran) = ran.as_mut() {
+                ran.push(node_state.label);
+            }
             let mut outputs: SmallVec<[Option<SlotValue>; 4]> =
                 smallvec![None; node_state.output_slots.len()];
             {
@@ -286,6 +348,10 @@ impl RenderGraphRunner {
             {
                 node_queue.push_front(node_state);
             }
+        }
+
+        if let Some(ran) = ran {
+            note_graph_order(graph, sub_graph, ran);
         }
 
         if let Some(debug_group) = debug_group {
